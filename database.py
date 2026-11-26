@@ -10,20 +10,37 @@ import os
 import re
 
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import text
+from sqlalchemy import MetaData, text
 
-db = SQLAlchemy()
+
+def schema_actif():
+    """Renvoie le schema PostgreSQL a utiliser, ou None."""
+    schema = os.environ.get('DB_SCHEMA', '').strip()
+    base = (
+        os.environ.get('DATABASE_URL', '') + ' ' +
+        os.environ.get('DATABASE_URL_CANDIDATES', '')
+    )
+    postgres = 'postgresql' in base or 'postgres://' in base
+    if postgres and re.fullmatch(r'[a-z_][a-z0-9_]*', schema):
+        return schema
+    return None
+
+
+# Prefixer toutes les tables par le schema : insensible au search_path,
+# donc compatible avec les poolers Supabase en mode session OU transaction.
+_schema = schema_actif()
+_metadata = MetaData(schema=_schema) if _schema else None
+db = SQLAlchemy(metadata=_metadata) if _metadata else SQLAlchemy()
 
 
 def init_db(app):
     db.init_app(app)
     with app.app_context():
-        schema = os.environ.get('DB_SCHEMA', '').strip()
-        uri = app.config.get('SQLALCHEMY_DATABASE_URI', '')
-        if (
-            schema and uri.startswith('postgresql')
-            and re.fullmatch(r'[a-z_][a-z0-9_]*', schema)
-        ):
-            db.session.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
-            db.session.commit()
-        db.create_all()
+        try:
+            if _schema:
+                db.session.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{_schema}"'))
+                db.session.commit()
+            db.create_all()
+        except Exception:
+            db.session.rollback()
+            raise

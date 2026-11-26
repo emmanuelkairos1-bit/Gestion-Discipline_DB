@@ -82,21 +82,61 @@ INSTANCE_PATH = '/tmp/don_bosco_instance' if SUR_VERCEL else None
 app = Flask(__name__, instance_path=INSTANCE_PATH)
 app.secret_key = os.environ.get('SECRET_KEY', 'don-bosco-discipline-2026-2027')
 
-_db_url = normaliser_database_url(os.environ.get('DATABASE_URL'))
+def urls_candidates():
+    """URLs PostgreSQL possibles (plusieurs poolers Supabase + repli direct)."""
+    urls = []
+    for cle in ('DATABASE_URL', 'DATABASE_URL_CANDIDATES'):
+        for morceau in re.split(r'[\s,]+', os.environ.get(cle, '').strip()):
+            if not morceau:
+                continue
+            u = normaliser_database_url(morceau)
+            if u and u not in urls:
+                urls.append(u)
+    return urls
+
+
+def url_joignable(url):
+    """Teste rapidement une URL avant de la confier a SQLAlchemy."""
+    try:
+        import psycopg2
+        conn = psycopg2.connect(url, connect_timeout=5)
+        cur = conn.cursor()
+        cur.execute('SELECT 1')
+        cur.fetchone()
+        cur.close()
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+# Les hôtes directs Supabase sont IPv6 uniquement ; Vercel sort en IPv4.
+# On essaie donc les poolers partages (IPv4) jusqu'a en trouver un valide.
+_candidats = urls_candidates()
+_db_url = _candidats[0] if _candidats else None
+if len(_candidats) > 1 and _db_url and _db_url.startswith('postgresql'):
+    for _u in _candidats:
+        if url_joignable(_u):
+            _db_url = _u
+            break
+
 DB_SCHEMA = os.environ.get('DB_SCHEMA', '').strip()
 if not re.fullmatch(r'[a-z_][a-z0-9_]*', DB_SCHEMA):
     DB_SCHEMA = ''  # jamais d'injection SQL via une variable d'environnement
+# SQLAlchemy 2.1 utilise psycopg3 par defaut pour ``postgresql://``.
+# On force explicitement le driver psycopg2 installe par requirements.txt.
+_uri = _db_url
+if _uri and _uri.startswith('postgresql://'):
+    _uri = 'postgresql+psycopg2://' + _uri[len('postgresql://'):]
 app.config['SQLALCHEMY_DATABASE_URI'] = (
-    _db_url or ('sqlite:///' + os.path.join(app.instance_path, 'don_bosco.db'))
+    _uri or ('sqlite:///' + os.path.join(app.instance_path, 'don_bosco.db'))
 )
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 if _db_url and _db_url.startswith('postgresql'):
     # Serverless : pas de connexion persistante entre deux invocations.
-    _connect_args = {'connect_timeout': 10}
-    if DB_SCHEMA:
-        # Isole les tables de cette application des autres schemas du projet.
-        _connect_args['options'] = f'-c search_path={DB_SCHEMA}'
-    _options = {'pool_pre_ping': True, 'connect_args': _connect_args}
+    # Le schema est prefixe sur les tables dans database.py (MetaData),
+    # aucune dependance au search_path de la connexion.
+    _options = {'pool_pre_ping': True, 'connect_args': {'connect_timeout': 10}}
     if NullPool is not None:
         _options['poolclass'] = NullPool
     app.config['SQLALCHEMY_ENGINE_OPTIONS'] = _options
@@ -112,7 +152,13 @@ for _dossier in (app.config['UPLOAD_FOLDER'], app.instance_path):
     except OSError:
         pass  # lecture seule : /tmp deja disponible
 
-init_db(app)
+DB_ERROR = None
+try:
+    init_db(app)
+except Exception as exc:
+    # On garde l'application chargeable pour que /health puisse signaler
+    # un probleme de connexion a la base plutot qu'une erreur 500 nue.
+    DB_ERROR = f'{type(exc).__name__}: {exc}'[:400]
 
 CLASSES = [
     '6IEME A', '6IEME B', '6IEME C',
@@ -210,8 +256,12 @@ def fr_datetime(dt):
 def _initialiser():
     if not hasattr(app, '_donnees_crees'):
         app._donnees_crees = True
-        with app.app_context():
-            db.create_all()
+        if DB_ERROR is None:
+            try:
+                with app.app_context():
+                    db.create_all()
+            except Exception:
+                db.session.rollback()
 
 
 @app.context_processor
@@ -1437,6 +1487,8 @@ def health():
         'app': 'Don Bosco Gestion Discipline 2026-2027',
         'database': 'postgresql' if (_db_url and _db_url.startswith('postgresql')) else 'sqlite',
         'schema': DB_SCHEMA or None,
+        'database_ok': DB_ERROR is None,
+        'database_error': DB_ERROR,
     })
 
 
