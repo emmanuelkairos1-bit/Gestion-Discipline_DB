@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
 # app.py - Don Bosco - Gestion Discipline 2026-2027
-# Deploiement : Render (connecter le repo GitHub)
+# Deploiement : Vercel (api/index.py) ou Render (gunicorn app:app).
+# Base : PostgreSQL / Supabase via DATABASE_URL, sinon SQLite local.
 # Aucun compte demo. Inscription obligatoire pour chaque surveillant.
 
 import os
 import io
+import json
+import re
 from datetime import datetime, timedelta
 from functools import wraps
+from urllib.parse import urlsplit, urlunsplit, quote, unquote
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
@@ -39,22 +43,74 @@ try:
 except Exception:
     HAS_REPORTLAB = False
 
+try:
+    from sqlalchemy.pool import NullPool
+except Exception:
+    NullPool = None
 
-app = Flask(__name__)
+
+def normaliser_database_url(url):
+    """Adapte l'URL fournie par l'hebergeur a SQLAlchemy 2 / psycopg2.
+
+    - Supabase/Render donnent parfois ``postgres://`` -> ``postgresql://``.
+    - Les caracteres speciaux du mot de passe (@, :, /) sont encodes.
+    """
+    if not url:
+        return None
+    if url.startswith('postgres://'):
+        url = 'postgresql://' + url[len('postgres://'):]
+    try:
+        p = urlsplit(url)
+        if p.password and p.hostname:
+            hote = f'[{p.hostname}]' if ':' in p.hostname else p.hostname
+            netloc = (
+                f'{quote(unquote(p.username or ""), safe="")}:'
+                f'{quote(unquote(p.password), safe="")}@{hote}'
+            )
+            if p.port:
+                netloc += f':{p.port}'
+            url = urlunsplit((p.scheme, netloc, p.path, p.query, p.fragment))
+    except ValueError:
+        pass
+    return url
+
+
+# Vercel : systeme de fichiers en lecture seule, seul /tmp est inscriptible.
+SUR_VERCEL = bool(os.environ.get('VERCEL') or os.environ.get('VERCEL_ENV'))
+INSTANCE_PATH = '/tmp/don_bosco_instance' if SUR_VERCEL else None
+
+app = Flask(__name__, instance_path=INSTANCE_PATH)
 app.secret_key = os.environ.get('SECRET_KEY', 'don-bosco-discipline-2026-2027')
 
+_db_url = normaliser_database_url(os.environ.get('DATABASE_URL'))
+DB_SCHEMA = os.environ.get('DB_SCHEMA', '').strip()
+if not re.fullmatch(r'[a-z_][a-z0-9_]*', DB_SCHEMA):
+    DB_SCHEMA = ''  # jamais d'injection SQL via une variable d'environnement
 app.config['SQLALCHEMY_DATABASE_URI'] = (
-    os.environ.get('DATABASE_URL') or
-    ('sqlite:///' + os.path.join(app.instance_path, 'don_bosco.db'))
+    _db_url or ('sqlite:///' + os.path.join(app.instance_path, 'don_bosco.db'))
 )
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['UPLOAD_FOLDER'] = os.path.join(
-    app.root_path, 'static', 'uploads', 'justificatifs'
+if _db_url and _db_url.startswith('postgresql'):
+    # Serverless : pas de connexion persistante entre deux invocations.
+    _connect_args = {'connect_timeout': 10}
+    if DB_SCHEMA:
+        # Isole les tables de cette application des autres schemas du projet.
+        _connect_args['options'] = f'-c search_path={DB_SCHEMA}'
+    _options = {'pool_pre_ping': True, 'connect_args': _connect_args}
+    if NullPool is not None:
+        _options['poolclass'] = NullPool
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = _options
+app.config['UPLOAD_FOLDER'] = (
+    '/tmp/don_bosco_uploads' if SUR_VERCEL else
+    os.path.join(app.static_folder, 'uploads', 'justificatifs')
 )
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
 
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-os.makedirs(app.instance_path, exist_ok=True)
+for _dossier in (app.config['UPLOAD_FOLDER'], app.instance_path):
+    try:
+        os.makedirs(_dossier, exist_ok=True)
+    except OSError:
+        pass  # lecture seule : /tmp deja disponible
 
 init_db(app)
 
@@ -1339,22 +1395,49 @@ def synthese_donnees_local():
 @login_required
 def backup():
     u = utilisateur_courant()
-    chemin_db = os.path.join(app.instance_path, 'don_bosco.db')
-    if not os.path.exists(chemin_db):
-        flash('Base de donnees introuvable.', 'danger')
-        return redirect(url_for('dashboard'))
+    horodatage = datetime.now().strftime('%Y%m%d_%H%M%S')
     ecrire_historique(
         u, 'SAUVEGARDE', f'{u.nom_complet} a telecharge une sauvegarde de la base de donnees.'
     )
+    chemin_db = os.path.join(app.instance_path, 'don_bosco.db')
+    if os.path.exists(chemin_db):
+        return send_file(
+            chemin_db, as_attachment=True,
+            download_name=f'don_bosco_backup_{horodatage}.db'
+        )
+    # Avec PostgreSQL/Supabase il n'y a pas de fichier .db : export JSON.
+    donnees = {
+        'eleves': [dict(vars(e)) for e in Eleve.query.all()],
+        'journal': [dict(vars(j)) for j in Journal.query.all()],
+        'utilisateurs': [
+            {k: v for k, v in vars(x).items() if k != 'password_hash'}
+            for x in Utilisateur.query.all()
+        ],
+        'parametres': [dict(vars(p)) for p in Parametre.query.all()],
+        'fiches_renvoi': [dict(vars(f)) for f in FicheRenvoi.query.all()],
+        'historique_actions': [dict(vars(h)) for h in HistoriqueAction.query.all()],
+    }
+    for table in donnees.values():
+        for ligne in table:
+            ligne.pop('_sa_instance_state', None)
+    tampon = io.BytesIO(
+        json.dumps(donnees, ensure_ascii=False, indent=2, default=str).encode('utf-8')
+    )
+    tampon.seek(0)
     return send_file(
-        chemin_db, as_attachment=True,
-        download_name=f'don_bosco_backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}.db'
+        tampon, mimetype='application/json', as_attachment=True,
+        download_name=f'don_bosco_backup_{horodatage}.json'
     )
 
 
 @app.route('/health')
 def health():
-    return jsonify({'status': 'ok', 'app': 'Don Bosco Gestion Discipline 2026-2027'})
+    return jsonify({
+        'status': 'ok',
+        'app': 'Don Bosco Gestion Discipline 2026-2027',
+        'database': 'postgresql' if (_db_url and _db_url.startswith('postgresql')) else 'sqlite',
+        'schema': DB_SCHEMA or None,
+    })
 
 
 if __name__ == '__main__':
